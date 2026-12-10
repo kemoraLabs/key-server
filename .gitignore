@@ -1,0 +1,5 @@
+data/
+admin_key*
+.dart_tool/
+build/
+*.log

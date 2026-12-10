@@ -1,0 +1,13 @@
+name: key_server
+description: Servidor de pruebas de KEY. Solo reenvía mensajes cifrados.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.0.0
+
+dependencies:
+  cryptography: ^2.9.0
+
+dev_dependencies:
+  test: ^1.24.0
