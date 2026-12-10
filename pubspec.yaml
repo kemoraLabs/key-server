@@ -8,6 +8,8 @@ environment:
 
 dependencies:
   cryptography: ^2.9.0
+  googleapis_auth: ^2.4.0
+  http: ^1.7.0
 
 dev_dependencies:
   test: ^1.24.0

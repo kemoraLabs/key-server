@@ -1,5 +1,7 @@
 data/
 admin_key*
+fcm_service_account*.json
+*service_account*.json
 .dart_tool/
 build/
 *.log

@@ -10,7 +10,17 @@ class Account {
   /// Cuándo se registró (milisegundos desde 1970).
   final int createdAt;
 
-  const Account(this.ed, this.x, {this.goldUntil, this.createdAt = 0});
+  /// Dirección de aviso del teléfono (token de Firebase). Sirve solo para
+  /// despertar el teléfono cuando hay un mensaje nuevo. null = sin avisos.
+  final String? push;
+
+  const Account(
+    this.ed,
+    this.x, {
+    this.goldUntil,
+    this.createdAt = 0,
+    this.push,
+  });
 
   bool get isGold => goldUntil != null;
 
@@ -19,6 +29,16 @@ class Account {
         x ?? this.x,
         goldUntil: goldUntil ?? this.goldUntil,
         createdAt: createdAt,
+        push: push,
+      );
+
+  /// Misma cuenta con otra dirección de aviso (o ninguna, si es null).
+  Account withPush(String? token) => Account(
+        ed,
+        x,
+        goldUntil: goldUntil,
+        createdAt: createdAt,
+        push: token,
       );
 
   Map<String, dynamic> toJson() => {
@@ -26,6 +46,7 @@ class Account {
         'x': x,
         'goldUntil': goldUntil,
         'createdAt': createdAt,
+        'push': push,
       };
 
   static Account? fromJson(Map<String, dynamic> json) {
@@ -34,11 +55,13 @@ class Account {
     if (ed is! String || x is! String) return null;
     final g = json['goldUntil'];
     final c = json['createdAt'];
+    final p = json['push'];
     return Account(
       ed,
       x,
       goldUntil: g is int ? g : null,
       createdAt: c is int ? c : 0,
+      push: p is String && p.isNotEmpty ? p : null,
     );
   }
 }

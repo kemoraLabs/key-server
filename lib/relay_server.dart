@@ -6,10 +6,12 @@ import 'dart:math';
 import 'package:cryptography/cryptography.dart';
 
 import 'admin_page.dart';
+import 'push_sender.dart';
 import 'relay_models.dart';
 import 'relay_storage.dart';
 import 'relay_support.dart';
 
+export 'push_sender.dart';
 export 'relay_models.dart';
 export 'relay_storage.dart';
 export 'relay_support.dart';
@@ -24,6 +26,10 @@ export 'relay_support.dart';
 /// - Una cuenta Gold vencida (pasada la gracia) no envía ni recibe.
 /// - Una misma cuenta no puede llenar el buzón de otra: hay un máximo de
 ///   mensajes pendientes por remitente.
+/// - Si el teléfono dejó su dirección de aviso, se le avisa (sin contenido)
+///   cuando llega un mensaje.
+/// - El buzón puede esperar unos segundos a que llegue algo (?wait=N) para
+///   que los mensajes lleguen casi al instante.
 class RelayServer {
   static const int maxPayloadChars = 64 * 1024;
   static const int maxBodyBytes = 96 * 1024;
@@ -35,6 +41,16 @@ class RelayServer {
 
   static const int maxClockSkewMs = 2 * 60 * 1000;
 
+  /// Máximo de segundos que el buzón espera un mensaje nuevo.
+  static const int maxWaitSeconds = 25;
+
+  /// Esperas abiertas a la vez: por cuenta y en total.
+  static const int maxWaitersPerAccount = 3;
+  static const int maxWaitersTotal = 5000;
+
+  /// Largo máximo de una dirección de aviso.
+  static const int maxPushTokenChars = 4096;
+
   static final _ed = Ed25519();
   static final _sha = Sha256();
   static final _idPattern = RegExp(r'^[A-Z0-9]{2}-[A-Z0-9]{4}-[A-Z0-9]{4}$');
@@ -43,10 +59,12 @@ class RelayServer {
   final RelayLimits limits;
   final String? _adminKey;
   final bool _trustProxy;
+  final PushSender? _push;
   final int Function() _nowMs;
 
   final Map<String, Account> _accounts = {};
   final Map<String, List<StoredMessage>> _inbox = {};
+  final Map<String, List<Completer<void>>> _waiters = {};
   final Random _rnd = Random.secure();
   HttpServer? _server;
   Timer? _cleanup;
@@ -56,19 +74,23 @@ class RelayServer {
   late final RateLimiter _badAuth;
   late final RateLimiter _adminFails;
   late final RateLimiter _lookups;
+  late final RateLimiter _pushes;
 
   /// [storage]: dónde guardar (por defecto memoria, se pierde al apagar).
   /// [adminKey]: clave del administrador; sin clave, el panel queda apagado.
   /// [trustProxy]: leer la IP real desde el proxy (solo detrás de HTTPS).
+  /// [push]: quien avisa a los teléfonos; sin él, no hay avisos.
   RelayServer({
     RelayStorage? storage,
     this.limits = const RelayLimits(),
     String? adminKey,
     bool trustProxy = false,
+    PushSender? push,
     int Function()? nowMs,
   })  : _storage = storage ?? MemoryStorage(),
         _adminKey = adminKey,
         _trustProxy = trustProxy,
+        _push = push,
         _nowMs = nowMs ?? (() => DateTime.now().millisecondsSinceEpoch) {
     _sends = RateLimiter(limits.sendsPerMinute, const Duration(minutes: 1), _nowMs);
     _registers =
@@ -79,6 +101,7 @@ class RelayServer {
         limits.adminFailsPerMinute, const Duration(minutes: 1), _nowMs);
     _lookups =
         RateLimiter(limits.lookupsPerMinute, const Duration(minutes: 1), _nowMs);
+    _pushes = RateLimiter(20, const Duration(minutes: 1), _nowMs);
   }
 
   /// Enciende el servidor. Devuelve el puerto en uso.
@@ -106,6 +129,12 @@ class RelayServer {
   Future<void> stop() async {
     _cleanup?.cancel();
     _cleanup = null;
+    for (final list in _waiters.values) {
+      for (final c in list) {
+        if (!c.isCompleted) c.complete();
+      }
+    }
+    _waiters.clear();
     await _server?.close(force: true);
     _server = null;
   }
@@ -173,6 +202,8 @@ class RelayServer {
         await _inboxOf(req, me);
       } else if (method == 'POST' && path == '/ack') {
         await _ack(req, me, body);
+      } else if (method == 'POST' && path == '/push-token') {
+        await _pushToken(req, me, body);
       } else {
         await _reply(req, 404, {'error': 'not_found'});
       }
@@ -237,12 +268,14 @@ class RelayServer {
       }
     }
 
-    // Al volver a registrarse se conserva el tipo de cuenta y la fecha
+    // Al volver a registrarse se conserva el tipo de cuenta, la fecha y la
+    // dirección de aviso
     final updated = Account(
       ed,
       x,
       goldUntil: existing?.goldUntil,
       createdAt: existing?.createdAt ?? _nowMs(),
+      push: existing?.push,
     );
     final changed = existing == null || existing.x != x;
     _accounts[id] = updated;
@@ -328,9 +361,90 @@ class RelayServer {
     await _reply(req, 200, {
       'id': id,
       'kind': account.isGold ? 'gold' : 'normal',
-            'ed': account.ed,
+      'ed': account.ed,
       'x': account.x,
     });
+  }
+
+  // ---------- Avisos al teléfono ----------
+
+  /// Guarda (o borra) la dirección de aviso del teléfono de quien pregunta.
+  /// Cuerpo: {"token": "..."}; con token vacío o null se borra.
+  Future<void> _pushToken(HttpRequest req, String me, List<int> body) async {
+    if (!_lookups.allow(me)) {
+      await _reply(req, 429, {'error': 'rate_limited'});
+      return;
+    }
+    final map = _jsonMap(body);
+    if (map == null || !map.containsKey('token')) {
+      await _reply(req, 400, {'error': 'bad_request'});
+      return;
+    }
+    final raw = map['token'];
+    String? value;
+    if (raw == null) {
+      value = null;
+    } else if (raw is String && raw.isEmpty) {
+      value = null;
+    } else if (raw is String && raw.length <= maxPushTokenChars) {
+      value = raw;
+    } else {
+      await _reply(req, 400, {'error': 'bad_request'});
+      return;
+    }
+
+    final account = _accounts[me]!;
+    if (account.push == value) {
+      await _reply(req, 200, {'ok': true});
+      return;
+    }
+
+    final before = Map<String, Account>.from(_accounts);
+    _accounts[me] = account.withPush(value);
+    // Un mismo teléfono no puede avisar a dos cuentas: si otra cuenta tenía
+    // esta misma dirección, se la quitamos.
+    if (value != null) {
+      for (final e in _accounts.entries.toList()) {
+        if (e.key != me && e.value.push == value) {
+          _accounts[e.key] = e.value.withPush(null);
+        }
+      }
+    }
+    try {
+      await _storage.saveAccounts(_accounts);
+    } catch (_) {
+      _accounts
+        ..clear()
+        ..addAll(before);
+      rethrow;
+    }
+    await _reply(req, 200, {'ok': true});
+  }
+
+  /// Avisa al teléfono de [to] (sin contenido) si tiene dirección de aviso.
+  void _notifyPhone(String to, Account recipient) {
+    final push = _push;
+    final token = recipient.push;
+    if (push == null || token == null) return;
+    if (_isExpired(to)) return;
+    if (!_pushes.allow(to)) return;
+    unawaited(_deliverPush(to, token, push));
+  }
+
+  Future<void> _deliverPush(String to, String token, PushSender push) async {
+    try {
+      final result = await push.notify(token);
+      if (result == PushResult.invalidToken) {
+        // Ese teléfono ya no existe o desinstaló la app: se olvida la dirección
+        final current = _accounts[to];
+        if (current != null && current.push == token) {
+          _accounts[to] = current.withPush(null);
+          await _storage.saveAccounts(_accounts);
+        }
+      }
+    } catch (_) {
+      // Un aviso que falla no debe afectar al servidor
+    }
   }
 
   // ---------- Mensajes ----------
@@ -394,7 +508,36 @@ class RelayServer {
       queue.remove(message);
       rethrow;
     }
+
+    // Despierta a quien esté esperando en el buzón y avisa al teléfono
+    _wake(to);
+    _notifyPhone(to, recipient);
+
     await _reply(req, 200, {'mid': mid});
+  }
+
+  /// Despierta las esperas abiertas del buzón de [id].
+  void _wake(String id) {
+    final list = _waiters.remove(id);
+    if (list == null) return;
+    for (final c in list) {
+      if (!c.isCompleted) c.complete();
+    }
+  }
+
+  int _waitSeconds(HttpRequest req) {
+    final raw = int.tryParse(req.uri.queryParameters['wait'] ?? '');
+    if (raw == null || raw <= 0) return 0;
+    return raw > maxWaitSeconds ? maxWaitSeconds : raw;
+  }
+
+  bool _canWait(String id) {
+    if ((_waiters[id]?.length ?? 0) >= maxWaitersPerAccount) return false;
+    var total = 0;
+    for (final l in _waiters.values) {
+      total += l.length;
+    }
+    return total < maxWaitersTotal;
   }
 
   Future<void> _inboxOf(HttpRequest req, String me) async {
@@ -406,6 +549,20 @@ class RelayServer {
     if (queue != null && _dropOld(queue)) {
       await _storage.saveInbox(me, queue);
     }
+
+    // Con ?wait=N, si no hay nada, espera hasta N segundos a que llegue algo
+    final wait = _waitSeconds(req);
+    if (wait > 0 && (_inbox[me]?.isEmpty ?? true) && _canWait(me)) {
+      final waiter = Completer<void>();
+      _waiters.putIfAbsent(me, () => []).add(waiter);
+      await waiter.future.timeout(Duration(seconds: wait), onTimeout: () {});
+      final open = _waiters[me];
+      if (open != null) {
+        open.remove(waiter);
+        if (open.isEmpty) _waiters.remove(me);
+      }
+    }
+
     final list = _inbox[me] ?? const <StoredMessage>[];
     await _reply(req, 200, {
       'messages': list.map((m) => m.toJson()).toList(),
@@ -460,6 +617,7 @@ class RelayServer {
       _badAuth.sweep();
       _adminFails.sweep();
       _lookups.sweep();
+      _pushes.sweep();
     } catch (_) {
       // Si falla, se reintenta en la próxima vuelta
     }
