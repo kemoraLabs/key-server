@@ -7,8 +7,11 @@ import 'package:googleapis_auth/auth_io.dart';
 import 'push_sender.dart';
 
 /// Avisa a los teléfonos Android con Firebase Cloud Messaging.
-/// El aviso solo dice "KEY: Nuevo mensaje"; no lleva texto ni remitente.
-class FcmPushSender implements PushSender {
+/// El aviso de mensaje solo dice "KEY: Nuevo mensaje". El aviso de llamada
+/// es un mensaje de datos de prioridad máxima que lleva solo el código de KEY
+/// de quien llama: la app lo recibe, lo busca en sus contactos y muestra ella
+/// misma la pantalla de llamada entrante.
+class FcmPushSender implements CallPushSender {
   final String projectId;
   final ServiceAccountCredentials _credentials;
   Future<AuthClient>? _client;
@@ -37,7 +40,45 @@ class FcmPushSender implements PushSender {
   }
 
   @override
-  Future<PushResult> notify(String token) async {
+  Future<PushResult> notify(String token) {
+    return _post({
+      'token': token,
+      'notification': {
+        'title': 'KEY',
+        'body': 'Nuevo mensaje · New message',
+      },
+      'android': {
+        'priority': 'HIGH',
+        'collapse_key': 'key_new_message',
+        'notification': {
+          'channel_id': 'key_messages',
+          'tag': 'key_new_message',
+        },
+      },
+    });
+  }
+
+  @override
+  Future<PushResult> notifyCall(
+    String token, {
+    bool end = false,
+    String? from,
+  }) {
+    return _post({
+      'token': token,
+      'data': {
+        't': end ? 'call_end' : 'call',
+        if (from != null) 'from': from,
+      },
+      'android': {
+        'priority': 'HIGH',
+        'ttl': '45s',
+        'collapse_key': 'key_call',
+      },
+    });
+  }
+
+  Future<PushResult> _post(Map<String, dynamic> message) async {
     try {
       final client = await _auth();
       final res = await client
@@ -46,23 +87,7 @@ class FcmPushSender implements PushSender {
               'https://fcm.googleapis.com/v1/projects/$projectId/messages:send',
             ),
             headers: {'content-type': 'application/json'},
-            body: jsonEncode({
-              'message': {
-                'token': token,
-                'notification': {
-                  'title': 'KEY',
-                  'body': 'Nuevo mensaje · New message',
-                },
-                'android': {
-                  'priority': 'HIGH',
-                  'collapse_key': 'key_new_message',
-                  'notification': {
-                    'channel_id': 'key_messages',
-                    'tag': 'key_new_message',
-                  },
-                },
-              },
-            }),
+            body: jsonEncode({'message': message}),
           )
           .timeout(const Duration(seconds: 10));
 

@@ -28,6 +28,9 @@ export 'relay_support.dart';
 ///   mensajes pendientes por remitente.
 /// - Si el teléfono dejó su dirección de aviso, se le avisa (sin contenido)
 ///   cuando llega un mensaje.
+/// - Si quien envía marca el envío como oferta de llamada, el aviso al
+///   teléfono es el de llamada entrante: lleva solo el código de KEY de quien
+///   llama, y el teléfono decide si suena (solo si es un contacto).
 /// - El buzón puede esperar unos segundos a que llegue algo (?wait=N) para
 ///   que los mensajes lleguen casi al instante.
 class RelayServer {
@@ -75,6 +78,7 @@ class RelayServer {
   late final RateLimiter _adminFails;
   late final RateLimiter _lookups;
   late final RateLimiter _pushes;
+  late final RateLimiter _callPushes;
 
   /// [storage]: dónde guardar (por defecto memoria, se pierde al apagar).
   /// [adminKey]: clave del administrador; sin clave, el panel queda apagado.
@@ -102,6 +106,7 @@ class RelayServer {
     _lookups =
         RateLimiter(limits.lookupsPerMinute, const Duration(minutes: 1), _nowMs);
     _pushes = RateLimiter(20, const Duration(minutes: 1), _nowMs);
+    _callPushes = RateLimiter(10, const Duration(minutes: 1), _nowMs);
   }
 
   /// Enciende el servidor. Devuelve el puerto en uso.
@@ -422,18 +427,44 @@ class RelayServer {
   }
 
   /// Avisa al teléfono de [to] (sin contenido) si tiene dirección de aviso.
-  void _notifyPhone(String to, Account recipient) {
+  /// Con [call] ('offer' o 'end') el aviso es de llamada: 'offer' hace sonar
+  /// el teléfono y 'end' quita la llamada que sonaba. [from] es el código de
+  /// KEY de quien llama; el teléfono lo busca en sus contactos.
+  void _notifyPhone(
+    String to,
+    Account recipient, {
+    String? call,
+    String? from,
+  }) {
     final push = _push;
     final token = recipient.push;
     if (push == null || token == null) return;
     if (_isExpired(to)) return;
+
+    if (call != null) {
+      if (!_callPushes.allow(to)) return;
+      unawaited(_deliverPush(to, token, push, call: call, from: from));
+      return;
+    }
     if (!_pushes.allow(to)) return;
     unawaited(_deliverPush(to, token, push));
   }
 
-  Future<void> _deliverPush(String to, String token, PushSender push) async {
+  Future<void> _deliverPush(
+    String to,
+    String token,
+    PushSender push, {
+    String? call,
+    String? from,
+  }) async {
     try {
-      final result = await push.notify(token);
+      final PushResult result;
+      if (call != null && push is CallPushSender) {
+        result = await push.notifyCall(token, end: call == 'end', from: from);
+      } else {
+        // Sin llamada (o con un avisador que no sabe de llamadas): aviso normal
+        result = await push.notify(token);
+      }
       if (result == PushResult.invalidToken) {
         // Ese teléfono ya no existe o desinstaló la app: se olvida la dirección
         final current = _accounts[to];
@@ -453,6 +484,9 @@ class RelayServer {
     final map = _jsonMap(body);
     final to = map?['to'];
     final payload = map?['payload'];
+    final callRaw = map?['call'];
+    final callKind =
+        (callRaw == 'offer' || callRaw == 'end') ? callRaw as String : null;
 
     if (to is! String || payload is! String) {
       await _reply(req, 400, {'error': 'bad_request'});
@@ -511,7 +545,7 @@ class RelayServer {
 
     // Despierta a quien esté esperando en el buzón y avisa al teléfono
     _wake(to);
-    _notifyPhone(to, recipient);
+    _notifyPhone(to, recipient, call: callKind, from: from);
 
     await _reply(req, 200, {'mid': mid});
   }
@@ -618,6 +652,7 @@ class RelayServer {
       _adminFails.sweep();
       _lookups.sweep();
       _pushes.sweep();
+      _callPushes.sweep();
     } catch (_) {
       // Si falla, se reintenta en la próxima vuelta
     }
