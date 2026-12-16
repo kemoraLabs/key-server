@@ -7,11 +7,12 @@ import 'package:googleapis_auth/auth_io.dart';
 import 'push_sender.dart';
 
 /// Avisa a los teléfonos Android con Firebase Cloud Messaging.
-/// El aviso de mensaje solo dice "KEY: Nuevo mensaje". El aviso de llamada
-/// es un mensaje de datos de prioridad máxima que lleva solo el código de KEY
-/// de quien llama: la app lo recibe, lo busca en sus contactos y muestra ella
-/// misma la pantalla de llamada entrante.
-class FcmPushSender implements CallPushSender {
+///
+/// Los avisos son mensajes de datos de prioridad máxima que llevan solo el
+/// código de KEY de quien escribe o llama (nunca el contenido). La app los
+/// recibe, busca ese código en sus contactos y muestra ella misma la
+/// notificación con el nombre.
+class FcmPushSender implements EventPushSender {
   final String projectId;
   final ServiceAccountCredentials _credentials;
   Future<AuthClient>? _client;
@@ -39,6 +40,8 @@ class FcmPushSender implements CallPushSender {
     );
   }
 
+  /// Aviso de mensaje sin saber de quién (versión anterior). Lo muestra el
+  /// propio Android, con un texto fijo.
   @override
   Future<PushResult> notify(String token) {
     return _post({
@@ -69,6 +72,47 @@ class FcmPushSender implements CallPushSender {
       'data': {
         't': end ? 'call_end' : 'call',
         if (from != null) 'caller': from,
+      },
+      'android': {
+        'priority': 'HIGH',
+        'ttl': '45s',
+        'collapse_key': 'key_call',
+      },
+    });
+  }
+
+  /// Mensaje nuevo de [from]. Solo datos: la app arma la notificación.
+  /// (FCM reserva la clave "from", por eso se usa "peer".)
+  @override
+  Future<PushResult> notifyMessageFrom(String token, {required String from}) {
+    return _post({
+      'token': token,
+      'data': {
+        't': 'msg',
+        'peer': from,
+      },
+      'android': {
+        'priority': 'HIGH',
+        'ttl': '21600s',
+        'collapse_key': 'key_msg_$from',
+      },
+    });
+  }
+
+  /// Llamada (o videollamada) de [from], o aviso de que se canceló.
+  @override
+  Future<PushResult> notifyCallFrom(
+    String token, {
+    required String from,
+    bool video = false,
+    bool end = false,
+  }) {
+    return _post({
+      'token': token,
+      'data': {
+        't': end ? 'call_end' : 'call',
+        'caller': from,
+        if (video && !end) 'video': '1',
       },
       'android': {
         'priority': 'HIGH',

@@ -29,10 +29,12 @@ export 'relay_support.dart';
 /// - Una misma cuenta no puede llenar el buzón de otra: hay un máximo de
 ///   mensajes pendientes por remitente.
 /// - Si el teléfono dejó su dirección de aviso, se le avisa (sin contenido)
-///   cuando llega un mensaje.
-/// - Si quien envía marca el envío como oferta de llamada, el aviso al
-///   teléfono es el de llamada entrante: lleva solo el código de KEY de quien
-///   llama, y el teléfono decide si suena (solo si es un contacto).
+///   cuando llega un mensaje. El aviso lleva solo el código de KEY de quien
+///   escribe; el teléfono arma la notificación con el nombre.
+/// - Si quien envía marca el envío como oferta de llamada ('offer', o
+///   'offer_video' si es videollamada), el aviso al teléfono es el de llamada
+///   entrante: lleva solo el código de KEY de quien llama, y el teléfono
+///   decide si suena (solo si es un contacto).
 /// - El buzón puede esperar unos segundos a que llegue algo (?wait=N) para
 ///   que los mensajes lleguen casi al instante.
 class RelayServer {
@@ -65,7 +67,7 @@ class RelayServer {
   final String? _adminKey;
   final bool _trustProxy;
   final PushSender? _push;
-    final TurnProvider? _turn;
+  final TurnProvider? _turn;
   final int Function() _nowMs;
 
   final Map<String, Account> _accounts = {};
@@ -82,26 +84,26 @@ class RelayServer {
   late final RateLimiter _lookups;
   late final RateLimiter _pushes;
   late final RateLimiter _callPushes;
-    late final RateLimiter _turnRequests;
-  
+  late final RateLimiter _turnRequests;
 
   /// [storage]: dónde guardar (por defecto memoria, se pierde al apagar).
   /// [adminKey]: clave del administrador; sin clave, el panel queda apagado.
   /// [trustProxy]: leer la IP real desde el proxy (solo detrás de HTTPS).
   /// [push]: quien avisa a los teléfonos; sin él, no hay avisos.
+  /// [turn]: quien entrega las credenciales del relevo de llamadas.
   RelayServer({
     RelayStorage? storage,
     this.limits = const RelayLimits(),
     String? adminKey,
     bool trustProxy = false,
     PushSender? push,
-        TurnProvider? turn,
+    TurnProvider? turn,
     int Function()? nowMs,
   })  : _storage = storage ?? MemoryStorage(),
         _adminKey = adminKey,
         _trustProxy = trustProxy,
         _push = push,
-                _turn = turn ?? CloudflareTurn.fromEnvironment(),
+        _turn = turn ?? CloudflareTurn.fromEnvironment(),
         _nowMs = nowMs ?? (() => DateTime.now().millisecondsSinceEpoch) {
     _sends = RateLimiter(limits.sendsPerMinute, const Duration(minutes: 1), _nowMs);
     _registers =
@@ -114,7 +116,7 @@ class RelayServer {
         RateLimiter(limits.lookupsPerMinute, const Duration(minutes: 1), _nowMs);
     _pushes = RateLimiter(20, const Duration(minutes: 1), _nowMs);
     _callPushes = RateLimiter(10, const Duration(minutes: 1), _nowMs);
-        _turnRequests = RateLimiter(20, const Duration(minutes: 1), _nowMs);
+    _turnRequests = RateLimiter(20, const Duration(minutes: 1), _nowMs);
   }
 
   /// Enciende el servidor. Devuelve el puerto en uso.
@@ -132,6 +134,10 @@ class RelayServer {
     final server = await HttpServer.bind(address, port);
     _server = server;
     server.listen(_handle);
+
+    if (_turn != null) {
+      stdout.writeln('Relevo de llamadas (TURN): encendido');
+    }
 
     _cleanup = Timer.periodic(const Duration(minutes: 10), (_) {
       _purgeAll();
@@ -216,7 +222,7 @@ class RelayServer {
       } else if (method == 'POST' && path == '/ack') {
         await _ack(req, me, body);
       } else if (method == 'POST' && path == '/push-token') {
-                await _pushToken(req, me, body);
+        await _pushToken(req, me, body);
       } else if (method == 'GET' && path == '/turn') {
         await _turnCredentials(req, me);
       } else {
@@ -437,9 +443,10 @@ class RelayServer {
   }
 
   /// Avisa al teléfono de [to] (sin contenido) si tiene dirección de aviso.
-  /// Con [call] ('offer' o 'end') el aviso es de llamada: 'offer' hace sonar
-  /// el teléfono y 'end' quita la llamada que sonaba. [from] es el código de
-  /// KEY de quien llama; el teléfono lo busca en sus contactos.
+  /// Con [call] ('offer', 'offer_video' o 'end') el aviso es de llamada:
+  /// 'offer' y 'offer_video' hacen sonar el teléfono y 'end' quita la llamada
+  /// que sonaba. [from] es el código de KEY de quien escribe o llama; el
+  /// teléfono lo busca en sus contactos.
   void _notifyPhone(
     String to,
     Account recipient, {
@@ -457,7 +464,7 @@ class RelayServer {
       return;
     }
     if (!_pushes.allow(to)) return;
-    unawaited(_deliverPush(to, token, push));
+    unawaited(_deliverPush(to, token, push, from: from));
   }
 
   Future<void> _deliverPush(
@@ -469,7 +476,19 @@ class RelayServer {
   }) async {
     try {
       final PushResult result;
-      if (call != null && push is CallPushSender) {
+      if (push is EventPushSender && from != null) {
+        // Aviso con el código de quien escribe o llama (sin contenido)
+        if (call != null) {
+          result = await push.notifyCallFrom(
+            token,
+            from: from,
+            video: call == 'offer_video',
+            end: call == 'end',
+          );
+        } else {
+          result = await push.notifyMessageFrom(token, from: from);
+        }
+      } else if (call != null && push is CallPushSender) {
         result = await push.notifyCall(token, end: call == 'end', from: from);
       } else {
         // Sin llamada (o con un avisador que no sabe de llamadas): aviso normal
@@ -488,7 +507,7 @@ class RelayServer {
     }
   }
 
-    // ---------- Relevo de llamadas ----------
+  // ---------- Relevo de llamadas ----------
 
   /// Entrega credenciales temporales del relevo (TURN) para una llamada.
   /// Solo para cuentas registradas y con un máximo por minuto, porque cada
@@ -515,13 +534,18 @@ class RelayServer {
     await _reply(req, 200, {'iceServers': servers});
   }
 
+  // ---------- Mensajes ----------
+
   Future<void> _send(HttpRequest req, String from, List<int> body) async {
     final map = _jsonMap(body);
     final to = map?['to'];
     final payload = map?['payload'];
     final callRaw = map?['call'];
-    final callKind =
-        (callRaw == 'offer' || callRaw == 'end') ? callRaw as String : null;
+    final callKind = (callRaw == 'offer' ||
+            callRaw == 'offer_video' ||
+            callRaw == 'end')
+        ? callRaw as String
+        : null;
 
     if (to is! String || payload is! String) {
       await _reply(req, 400, {'error': 'bad_request'});
@@ -688,7 +712,7 @@ class RelayServer {
       _lookups.sweep();
       _pushes.sweep();
       _callPushes.sweep();
-            _turnRequests.sweep();
+      _turnRequests.sweep();
     } catch (_) {
       // Si falla, se reintenta en la próxima vuelta
     }
