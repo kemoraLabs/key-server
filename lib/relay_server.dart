@@ -7,11 +7,13 @@ import 'package:cryptography/cryptography.dart';
 
 import 'admin_page.dart';
 import 'push_sender.dart';
+import 'turn_provider.dart';
 import 'relay_models.dart';
 import 'relay_storage.dart';
 import 'relay_support.dart';
 
 export 'push_sender.dart';
+export 'turn_provider.dart';
 export 'relay_models.dart';
 export 'relay_storage.dart';
 export 'relay_support.dart';
@@ -63,6 +65,7 @@ class RelayServer {
   final String? _adminKey;
   final bool _trustProxy;
   final PushSender? _push;
+    final TurnProvider? _turn;
   final int Function() _nowMs;
 
   final Map<String, Account> _accounts = {};
@@ -79,6 +82,8 @@ class RelayServer {
   late final RateLimiter _lookups;
   late final RateLimiter _pushes;
   late final RateLimiter _callPushes;
+    late final RateLimiter _turnRequests;
+  
 
   /// [storage]: dónde guardar (por defecto memoria, se pierde al apagar).
   /// [adminKey]: clave del administrador; sin clave, el panel queda apagado.
@@ -90,11 +95,13 @@ class RelayServer {
     String? adminKey,
     bool trustProxy = false,
     PushSender? push,
+        TurnProvider? turn,
     int Function()? nowMs,
   })  : _storage = storage ?? MemoryStorage(),
         _adminKey = adminKey,
         _trustProxy = trustProxy,
         _push = push,
+                _turn = turn ?? CloudflareTurn.fromEnvironment(),
         _nowMs = nowMs ?? (() => DateTime.now().millisecondsSinceEpoch) {
     _sends = RateLimiter(limits.sendsPerMinute, const Duration(minutes: 1), _nowMs);
     _registers =
@@ -107,6 +114,7 @@ class RelayServer {
         RateLimiter(limits.lookupsPerMinute, const Duration(minutes: 1), _nowMs);
     _pushes = RateLimiter(20, const Duration(minutes: 1), _nowMs);
     _callPushes = RateLimiter(10, const Duration(minutes: 1), _nowMs);
+        _turnRequests = RateLimiter(20, const Duration(minutes: 1), _nowMs);
   }
 
   /// Enciende el servidor. Devuelve el puerto en uso.
@@ -208,7 +216,9 @@ class RelayServer {
       } else if (method == 'POST' && path == '/ack') {
         await _ack(req, me, body);
       } else if (method == 'POST' && path == '/push-token') {
-        await _pushToken(req, me, body);
+                await _pushToken(req, me, body);
+      } else if (method == 'GET' && path == '/turn') {
+        await _turnCredentials(req, me);
       } else {
         await _reply(req, 404, {'error': 'not_found'});
       }
@@ -478,7 +488,32 @@ class RelayServer {
     }
   }
 
-  // ---------- Mensajes ----------
+    // ---------- Relevo de llamadas ----------
+
+  /// Entrega credenciales temporales del relevo (TURN) para una llamada.
+  /// Solo para cuentas registradas y con un máximo por minuto, porque cada
+  /// llamada que pasa por el relevo consume datos del plan.
+  Future<void> _turnCredentials(HttpRequest req, String me) async {
+    final turn = _turn;
+    if (turn == null) {
+      await _reply(req, 404, {'error': 'turn_off'});
+      return;
+    }
+    if (_isExpired(me)) {
+      await _reply(req, 403, {'error': 'gold_expired'});
+      return;
+    }
+    if (!_turnRequests.allow(me)) {
+      await _reply(req, 429, {'error': 'rate_limited'});
+      return;
+    }
+    final servers = await turn.iceServers();
+    if (servers == null) {
+      await _reply(req, 502, {'error': 'turn_failed'});
+      return;
+    }
+    await _reply(req, 200, {'iceServers': servers});
+  }
 
   Future<void> _send(HttpRequest req, String from, List<int> body) async {
     final map = _jsonMap(body);
@@ -653,6 +688,7 @@ class RelayServer {
       _lookups.sweep();
       _pushes.sweep();
       _callPushes.sweep();
+            _turnRequests.sweep();
     } catch (_) {
       // Si falla, se reintenta en la próxima vuelta
     }
