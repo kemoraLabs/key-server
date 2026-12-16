@@ -604,7 +604,9 @@ class RelayServer {
 
     // Despierta a quien esté esperando en el buzón y avisa al teléfono
     _wake(to);
-    _notifyPhone(to, recipient, call: callKind, from: from);
+    if (map?['quiet'] != true || callKind != null) {
+      _notifyPhone(to, recipient, call: callKind, from: from);
+    }
 
     await _reply(req, 200, {'mid': mid});
   }
